@@ -11,3 +11,18 @@ PC에서 `python make_cloud_model.py <best_checkpoint.pth> <spm_small_chat_gpt.m
 `model_files/` 안의 파일(model.pt.part01, 02 ..., spm_small_chat_gpt.model)을 GitHub 맨 위에 다시 올리면
 (조각 수가 줄었으면 남은 옛 조각은 지운다)
 Render가 자동으로 새로 배포한다.
+
+### Owner-only NVIDIA Build preview
+
+Set `QUERYBOT_NVIDIA_API_KEY` as a secret environment variable on Render
+and restart/deploy the service. The existing signed Google login and
+`OWNER_EMAILS` allowlist govern both discovery and chat; Google Drive
+login alone does not enable these models. With no key, neither model is listed.
+Use NVIDIA Build's free prototype endpoint only for private testing. Nova G
+and its existing fallbacks are unchanged.
+
+The preview sends only the submitted message and, with Mistral Large 4,
+at most one attached image to NVIDIA. It does not send conversation history,
+saved memories, location, Google credentials or document attachments.
+It does not silently fall back to a different model, and it does not use
+QueryBot's browser tools or the anonymous answer-resume cache.

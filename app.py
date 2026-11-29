@@ -39,6 +39,7 @@ from np_model import NPModel
 from np_sampling import banned_ids, pick_next, space_id_of
 import wiki_search  # 지식 질문은 위키백과에서 찾아 답함 (2026-10-20)
 import acct_store  # 로그인한 사람의 대화를 Cloudflare D1에 저장 (2026-11-15)
+import nvidia_chat
 import school  # 주인 전용 학교 기출 — 저장된 대화를 다시 열 때 문항 그림 (2026-11-26)
 import cf_chat  # 'Gemma 4'(Cloudflare Workers AI 무료) — 열쇠(CF_ACCOUNT_ID·CF_API_TOKEN)가 있을 때만 목록에 나옴 (2026-11-08)
 
@@ -538,9 +539,13 @@ def read_session(s: str):
     return c
 
 
-def session_owner(s: str) -> bool:
+def account_is_owner(s: str) -> bool:
     c = read_session(s) if s else None
-    return bool(c and c.get("o") and OWNER_EMAILS and cf_chat.runpod_ready())
+    return bool(c and c.get("o") and OWNER_EMAILS)
+
+
+def session_owner(s: str) -> bool:
+    return cf_chat.runpod_ready() and account_is_owner(s)
 
 
 def _id_claims(tok: str) -> dict:
@@ -676,9 +681,13 @@ class OwnerIn(BaseModel):
 @app.post("/owner")
 def owner_check(body: OwnerIn, request: Request):
     check_rate_limit(client_ip(request))
-    if not (session_owner(body.s) or is_owner(body.gd)):
-        return {"owner": False, "models": []}
-    return {"owner": True, "models": [{"key": RUNPOD_KEY, "label": RUNPOD_LABEL}]}
+    account_owner = account_is_owner(body.s)
+    models = []
+    if cf_chat.runpod_ready() and (account_owner or is_owner(body.gd)):
+        models.append({"key": RUNPOD_KEY, "label": RUNPOD_LABEL})
+    if account_owner and nvidia_chat.ready():
+        models.extend({"key": key, "label": label} for key, (label, _) in nvidia_chat.MODELS.items())
+    return {"owner": bool(models), "models": models}
 
 
 class SchoolImgIn(BaseModel):
@@ -758,7 +767,8 @@ def chat_result(rid: str):
 
 @app.post("/chat")
 def chat(body: ChatIn, request: Request):
-    rid = body.rid if body.rid and RID_RE.fullmatch(body.rid) else ""
+    # Preview answers are not put in the anonymous resume cache.
+    rid = body.rid if body.model not in nvidia_chat.MODELS and RID_RE.fullmatch(body.rid) else ""
     if rid:
         _result_put(rid, "running")
     try:
@@ -818,7 +828,49 @@ def chat_stream(body: ChatIn, request: Request):
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+def _nvidia_preview(body: ChatIn, request: Request):
+    if not account_is_owner(body.s):
+        raise HTTPException(status_code=403, detail="실험 모델은 주인 계정으로 로그인하면 쓸 수 있어요.")
+    if not nvidia_chat.ready():
+        raise HTTPException(status_code=400, detail="실험 모델의 NVIDIA API 키가 아직 설정되지 않았어요.")
+    text = body.message.strip()
+    if len(text) > nvidia_chat.MAX_TEXT:
+        raise HTTPException(status_code=400, detail="실험 모델은 한 번에 2만 자까지 보낼 수 있어요.")
+    if body.files:
+        raise HTTPException(status_code=400, detail="실험 모델은 문서 파일을 받지 않아요.")
+    if body.images:
+        if body.model != "mistral" or len(body.images) != 1:
+            raise HTTPException(status_code=400, detail="이미지는 Mistral Large 4에 한 장만 보낼 수 있어요.")
+        image = body.images[0]
+        if len(image) > MAX_IMAGE_CHARS or not IMAGE_URL.fullmatch(image) or image.startswith("data:image/gif;"):
+            raise HTTPException(status_code=400, detail="JPG, PNG 또는 WebP 이미지를 올려 주세요.")
+        text = text or ATTACH_DEFAULT
+    if not text:
+        raise HTTPException(status_code=400, detail="빈 메시지")
+    check_rate_limit(client_ip(request))
+    if not nvidia_in_flight.acquire(blocking=False):
+        raise HTTPException(status_code=429, detail="다른 실험 모델 답변이 끝난 뒤 다시 보내 주세요.")
+    try:
+        return nvidia_chat.reply(body.model, text, body.images, body.think)
+    except nvidia_chat.Unavailable as e:
+        log(f"[{body.model}] NVIDIA preview failed ({e.status or 'connection/response'})")
+        if e.status in (401, 403):
+            why = "NVIDIA API 키나 모델 접근 권한을 확인해 주세요."
+        elif e.status in (402, 429):
+            why = "NVIDIA 무료 사용 한도에 도달했거나 모델이 바빠요. 나중에 다시 시도해 주세요."
+        else:
+            why = "NVIDIA 모델이 답을 보내지 못했어요. 잠시 뒤에 다시 시도해 주세요."
+        raise HTTPException(status_code=429, detail=why) from None
+    finally:
+        nvidia_in_flight.release()
+
+
+nvidia_in_flight = threading.BoundedSemaphore(1)
+
+
 def _chat_core(body: ChatIn, request: Request):
+    if body.model in nvidia_chat.MODELS:
+        return _nvidia_preview(body, request)
     # 글자 수 제한 없음 (2026-11-10). Gemma 4는 줄바꿈을 살려서(코드·긴 글), 기본 모델은 한 줄로 펴서 앞부분만
     raw = body.message.replace("\r\n", "\n").replace("\r", "\n")
     flat = " ".join(raw.split())
