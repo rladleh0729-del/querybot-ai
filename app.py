@@ -851,7 +851,8 @@ def _nvidia_preview(body: ChatIn, request: Request):
     if not nvidia_in_flight.acquire(blocking=False):
         raise HTTPException(status_code=429, detail="다른 실험 모델 답변이 끝난 뒤 다시 보내 주세요.")
     try:
-        return nvidia_chat.reply(body.model, text, body.images, body.think, body.history)  # 2026-11-29: 앞 대화도 함께
+        # 2026-11-29: 앞 대화도 함께 + /chat/stream이면 쓰는 대로 사이트에(cf_chat과 같은 sink)
+        return nvidia_chat.reply(body.model, text, body.images, body.think, body.history, sink=cf_chat._stream_sink.get())
     except nvidia_chat.Unavailable as e:
         log(f"[{body.model}] NVIDIA preview failed ({e.status or 'connection/response'})")
         if e.status in (401, 403):

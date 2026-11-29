@@ -2,6 +2,7 @@
 2026-11-29 사용자 "앞 대화 잇기": 이 대화의 최근 주고받기(최대 10줄·4만 자)를 함께 보냄 — 기억·위치·파일·도구는 여전히 안 보냄"""
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 
@@ -14,6 +15,7 @@ MODELS = {
 MAX_TEXT = 20_000
 HISTORY_TURNS = 10      # 앞 대화 최근 10줄(5번 주고받기)
 HISTORY_CHARS = 40_000  # 앞 대화 글자 합 한도(오래된 것부터 뺌)
+MAX_SECONDS = 600       # 한 답 전체 시간 한도(흘려 받기, 2026-11-29)
 
 
 def ready():
@@ -49,7 +51,7 @@ def _history(history):
     return out
 
 
-def reply(model, text, images, think=False, history=None):
+def reply(model, text, images, think=False, history=None, sink=None):
     label, model_id = MODELS[model]
     key = os.environ.get(KEY_NAME, "").strip()
     if not key:
@@ -59,11 +61,14 @@ def reply(model, text, images, think=False, history=None):
     if images:
         content = [{"type": "text", "text": text}]
         content += [{"type": "image_url", "image_url": {"url": image}} for image in images]
+    # 2026-11-29 사용자 화면: '복잡한 게임 코드' 부탁에 "NVIDIA 모델이 답을 보내지 못했어요" — 한 번에 받기(stream False)는
+    # 긴 답을 다 쓸 때까지 아무것도 안 와서 120초 기다리기에 걸림, 답 한도 4,096토큰도 코드엔 모자람
+    # → 흘려 받기(stream True): 쓰는 대로 받아 sink로 사이트에 실시간 전달, 답 한도 16,384(생각 켜면 32,768), 전체 10분까지
     body = {
         "model": model_id,
         "messages": past + [{"role": "user", "content": content}],
-        "stream": False,
-        "max_tokens": 8192 if think else 4096,
+        "stream": True,
+        "max_tokens": 32768 if think else 16384,
         "temperature": 0.5,
     }
     if model == "nemotron":
@@ -72,14 +77,38 @@ def reply(model, text, images, think=False, history=None):
         body["reasoning_effort"] = "high"
     req = urllib.request.Request(ENDPOINT, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json",
-                                          "Accept": "application/json",
+                                          "Accept": "text/event-stream",
                                           "Authorization": "Bearer " + key})
+    parts, finish, started, shown = [], None, time.time(), 0.0
     try:
-        with urllib.request.urlopen(req, timeout=120) as response:
-            data = json.load(response)
-        choice = data["choices"][0]
-        answer = choice["message"]["content"]
-        if not isinstance(answer, str) or not answer.strip():
+        with urllib.request.urlopen(req, timeout=180) as response:  # 180초 = 글 조각 사이 최대 기다림(생각 중에도 조각이 옴)
+            for raw in response:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    j = json.loads(data)
+                except ValueError:
+                    continue
+                ch = (j.get("choices") or [{}])[0] or {}
+                piece = (ch.get("delta") or {}).get("content")
+                if isinstance(piece, str) and piece:
+                    parts.append(piece)
+                    if sink and time.time() - shown > 0.1:  # 사이트로는 0.1초마다
+                        shown = time.time()
+                        try:
+                            sink("".join(parts))
+                        except Exception:  # noqa: BLE001
+                            pass
+                finish = ch.get("finish_reason") or finish
+                if time.time() - started > MAX_SECONDS:
+                    finish = "time"
+                    break
+        answer = "".join(parts)
+        if not answer.strip():
             raise ValueError("No response text")
     except urllib.error.HTTPError as e:
         status = e.code
@@ -87,5 +116,6 @@ def reply(model, text, images, think=False, history=None):
         raise Unavailable(status) from None
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         raise Unavailable() from None
-    suffix = "\n\n(응답 길이 한도에 도달했어요.)" if choice.get("finish_reason") == "length" else ""
+    suffix = ("\n\n(응답 길이 한도에 도달했어요.)" if finish == "length"
+              else "\n\n(10분 시간 한도에 도달했어요.)" if finish == "time" else "")
     return {"reply": answer.strip() + suffix, "kept_turns": len(past) // 2, "answered_by": label}
