@@ -21,8 +21,9 @@ login alone does not enable these models. With no key, neither model is listed.
 Use NVIDIA Build's free prototype endpoint only for private testing. Nova G
 and its existing fallbacks are unchanged.
 
-The preview sends only the submitted message and, with Mistral Large 4,
-at most one attached image to NVIDIA. It does not send conversation history,
+The preview sends the submitted message, the recent turns of the current
+conversation (up to 10 lines / 40,000 characters, added 2026-11-29) and, with
+Mistral Large 4, at most one attached image to NVIDIA. It does not send
 saved memories, location, Google credentials or document attachments.
 It does not silently fall back to a different model, and it does not use
 QueryBot's browser tools or the anonymous answer-resume cache.
