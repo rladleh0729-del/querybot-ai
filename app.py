@@ -82,6 +82,8 @@ SPECIALS = ("<|document_end|>", "<|user|>", "<|assistant|>", "<|system|>", "<|do
 ALLOWED_ORIGINS = [
     "https://querybot.kr",
     "https://www.querybot.kr",
+    "https://clala.app",
+    "https://www.clala.app",
     "http://localhost:8000",
     "http://127.0.0.1:8000",
     "http://localhost:5500",
